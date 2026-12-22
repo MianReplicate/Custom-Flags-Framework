@@ -150,6 +150,14 @@ local function containsString(str, look)
     return false
 end
 
+local function splitString(inputstr, sep)
+	local t={}
+	for str in string.gmatch(inputstr, "([^"..sep.."]+)") do
+			table.insert(t, str)
+	end
+	return t
+end
+
 local function getLengthOfDict(dict)
 	local count = 0
 	for _, _ in pairs(dict) do
@@ -170,10 +178,165 @@ local function getTeams()
 	}
 end
 
+local function isMultiplayer()
+	return Lobby ~= nil and #Lobby.members > 0
+end
+
+local function isHost()
+	return not isMultiplayer() or Lobby.isHost
+end
+
+local function isClient()
+	return not isHost()
+end
+
+function MianFlagFramework:serializePacket(tableData)
+	local msg = ""
+	for i, item in ipairs(tableData) do
+		msg = msg..item
+		if(i ~= #tableData) then
+			msg = msg..";;"
+		end
+	end
+
+	self:debug("Serialized:", msg)
+	return msg
+end
+
+function MianFlagFramework:deserializePacket(stringData)
+	local msg = splitString(stringData, ";;")
+
+	self:debug("Deserialized:", table.concat(msg, ";;"))
+	return msg
+end
+
+function MianFlagFramework:sendPacket(data, packetType, reliable)
+	if(isMultiplayer()) then
+		self:debug("Sending packet type:", packetType)
+		OnlinePlayer.SendPacketToServer(self:serializePacket(data), packetType, reliable)
+	end
+end
+
+function MianFlagFramework:sendPacketToPlayer(playerActor, data, packetType, reliable)
+	if(isClient()) then
+		self:warn("Client tried sending data to other people!")
+		return
+	end
+
+	table.insert(data, 1, playerActor.name)
+	self:sendPacket(data, packetType, reliable)
+end
+
+function MianFlagFramework:sendPacketToEveryone(data, packetType, reliable)
+	if(isClient()) then
+		self:warn("Client tried sending data to other people!")
+		return
+	end
+
+	table.insert(data, 1, "*")
+	self:sendPacket(data, packetType, reliable)
+end
+
+function MianFlagFramework:sendPacketToServer(data, packetType, reliable)
+	if(isHost()) then
+		self:warn("Host tried sending data to server!")
+		return
+	end
+
+	table.insert(data, 1, "SERVER")
+	table.insert(data, 2, Player.actor.name)
+	self:sendPacket(data, packetType, reliable)
+end
+
+function MianFlagFramework:onPacketReceived(packetType, data)
+	self.script.StartCoroutine(function()
+		while(not self.GameStarted) do
+			self:log("Received packet but framework is not finished loading yet!")
+			coroutine.yield(WaitForSeconds(0.2))
+		end
+
+		local args = self:deserializePacket(data)
+
+		if(isHost() and args[1] == "SERVER") then -- for host
+			self:debug("Received packet type:", packetType)
+			local player = args[2]
+
+			if(packetType == self.ReadyToSyncPacketID) then
+				self:synchronizeAll(OnlinePlayer.GetPlayerFromName(player))
+			elseif(packetType == self.GimmeMaterialColorPacketID) then
+				local capturePoint = self.NamesToCapturePoints[args[3]]
+
+				if(capturePoint and capturePoint.flagRenderer and capturePoint.flagRenderer.material and capturePoint.flagRenderer.material.mainTexture) then
+					local color = capturePoint.flagRenderer.material.color
+
+					self:sendPacketToPlayer(OnlinePlayer.GetPlayerFromName(player), {capturePoint.name, color.r, color.g, color.b, color.a}, self.GimmeMaterialColorPacketID, true)
+				end
+			end
+		elseif(args[1] == "*" or args[1] == Player.actor.name) then -- for client
+			self:debug("Received packet type:", packetType)
+
+			if(packetType == self.AssignFlagTexturePacketID) then
+				local capturePoint = self.NamesToCapturePoints[args[2]]
+
+				if(args[3] == "DEFAULT") then
+					capturePoint.flagRenderer.material.SetTexture("_MainTex", nil)
+					capturePoint.flagRenderer.material.name = "DEFAULT"
+					return
+				end
+				local texData = self:getData("flags", args[3])
+
+				self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texData.texture, texData.overrideMaterialColor))
+			elseif(packetType == self.AssignMeshAndFlagToActorPacketID) then
+				local actorName = args[2]
+				local textureName = args[3]
+				local meshes = {}
+
+				local i = 4
+				repeat
+					table.insert(meshes, self:getData("meshes", args[i]).mesh)
+					i = i + 1
+				until i > #args
+
+				local actor = self.NamesToActors[actorName]
+				local texture = self:getData("flags", textureName).texture
+				
+				for _, mesh in ipairs(meshes) do 
+					self:addMeshDataToActor(actor, texture, mesh)
+				end
+			elseif(packetType == self.GimmeMaterialColorPacketID) then
+				local capturePoint = self.NamesToCapturePoints[args[2]]
+
+				if(capturePoint and capturePoint.flagRenderer and capturePoint.flagRenderer.material and capturePoint.flagRenderer.material.mainTexture) then
+					local color = Color(args[3], args[4], args[5], args[6])
+
+					capturePoint.flagRenderer.material.color = color
+					self:debug("Adjusted color manually for ", capturePoint.name)
+				end
+			end
+		end
+	end)
+end
+
+function MianFlagFramework:synchronizeAll(actor)
+	for _, flag in ipairs(self.Flags) do
+		if(flag and flag.flagRenderer and flag.flagRenderer.material and flag.flagRenderer.material.mainTexture) then
+			local flagName = flag.name
+			local textureName = flag.flagRenderer.material.mainTexture.name
+			local data = {flagName, textureName}
+
+			if(actor) then
+				self:sendPacketToPlayer(actor, data, self.AssignFlagTexturePacketID, true)
+			else
+				self:sendPacketToEveryone(data, self.AssignFlagTexturePacketID, true)
+			end
+		end
+	end
+end
+
 function MianFlagFramework:passesBlacklist(nameToMatch)
 	local isInList = false
 	nameToMatch = nameToMatch:upper()
-	for name in string.gmatch(self.Blacklist, "([^,]+)") do
+	for _, name in ipairs(splitString(self.Blacklist, ",")) do
 		if(name:upper():gsub(" %(CLONE%)", "") == nameToMatch) then
 			isInList = true
 			break
@@ -256,6 +419,10 @@ function MianFlagFramework:Awake()
 	self.SetIndividualActorColor = config.GetBool("SetActorColorToFlagColor")
 	self.Blacklist = config.GetString("Blacklist")
 	self.IsWhitelist = config.GetBool("IsWhitelist")
+	self.AssignFlagTexturePacketID = 250
+	self.AssignMeshAndFlagToActorPacketID = 249
+	self.ReadyToSyncPacketID = 248
+	self.GimmeMaterialColorPacketID = 251
 	self.IsCloth = self.targets.IsCloth
 	self.TemplateMaterial = self.targets.TemplateMaterial
 	self.RegisteringPacks = false
@@ -278,6 +445,8 @@ function MianFlagFramework:Awake()
 	self.ActorsHaveListener = {}
 
 	self.TeamToActors = {}
+	self.NamesToCapturePoints = {}
+	self.NamesToActors = {}
 	self.ActorsToStoredMeshRenderer = {}
 
 	self.TextureForSpawn = {}
@@ -493,11 +662,23 @@ function MianFlagFramework:Awake()
 		if(actor.team) ~= Team.Neutral then 
 			table.insert(self.TeamToActors[actor.team], actor)
 		 end
+		 self.NamesToActors[actor.name] = actor
+	end
+
+	for _, point in ipairs(ActorManager.capturePoints) do
+		self.NamesToCapturePoints[point.name] = point
+	end
+
+	if(isMultiplayer()) then
+		self:log("I see that you are in multiplayer... have fun, bugs be ahoy! You are the "..((isHost() and "Host") or "Client"))
+
+		GameEventsOnline.onReceivePacket.AddListener(self, "onPacketReceived")
 	end
 end
 
 function MianFlagFramework:Start()
 	self:log("Starting framework version "..self.version)
+
     self.RegisteringPacks = true
     local scriptedBehaviours = GameObject.FindObjectsOfType(ScriptedBehaviour)
     for _, behaviour in ipairs(scriptedBehaviours) do
@@ -523,7 +704,9 @@ function MianFlagFramework:Start()
 	end
 	
 	for _, capturePoint in ipairs(self.Flags) do
-		self:autoSetPointMaterial(capturePoint)
+		if(isHost()) then
+			self:autoSetPointMaterial(capturePoint)
+		end
 		self.script.AddValueMonitor("pendingOwner", "onPendingOwnerChanged", capturePoint)
 	end
 
@@ -550,147 +733,158 @@ function MianFlagFramework:Start()
 		self:log("Detected Mian's Love Bites!")
 	end
 
-	GameEvents.onCapturePointCaptured.AddListener(self,"autoSetPointMaterial")
-	GameEvents.onCapturePointNeutralized.AddListener(self,"autoSetPointMaterial")
 	GameEvents.onActorSpawn.AddListener(self, "onActorSpawn")
 	GameEvents.onMatchEnd.AddListener(self, "onMatchEnd")
+	GameEvents.onCapturePointCaptured.AddListener(self,"autoSetPointMaterial")
+	GameEvents.onCapturePointNeutralized.AddListener(self,"autoSetPointMaterial")
 
-	if(self.ApplyTextureToVehicles) then
-		GameEvents.onVehicleSpawn.AddListener(self, "onVehicleSpawned")
-	end
+	if(isHost()) then
+		if(self.ApplyTextureToVehicles) then
+			GameEvents.onVehicleSpawn.AddListener(self, "onVehicleSpawned")
+		end
 
-	local TeamToName = cloneDict(self.TeamToName)
-	TeamToName[Team.Neutral] = nil
-	TeamToName = dictToArray(TeamToName)
+		local TeamToName = cloneDict(self.TeamToName)
+		TeamToName[Team.Neutral] = nil
+		TeamToName = dictToArray(TeamToName)
 
-	local decision = self.ExecuteConfigForTeam
+		local decision = self.ExecuteConfigForTeam
 
-	if(decision == 0 or decision == 1) then
-		for index, value in ipairs(TeamToName) do
-			if(value.key == (decision == 0 and "Blue") or value.key == (decision == 1 and "Red")) then
-				table.insert(TeamToName, table.remove(TeamToName, index), 1);
-				break
+		if(decision == 0 or decision == 1) then
+			for index, value in ipairs(TeamToName) do
+				if(value.key == (decision == 0 and "Blue") or value.key == (decision == 1 and "Red")) then
+					table.insert(TeamToName, table.remove(TeamToName, index), 1);
+					break
+				end
 			end
-		end
-	else
-		TeamToName = shuffleArray(TeamToName)
-	end
-
-	self.commandContext = {
-		type = "meshes",
-		allowDupes = true
-	}
-	self:executeStringList(self.AssignedMeshes)
-
-	self.commandContext = {
-		type = "voices",
-		allowDupes = true
-	}
-	self:executeStringList(self.AssignedVoices)
-
-	-- Indexes will still work with enums, so do not worry about team
-	local index = -1
-
-	for _, pair in pairs(TeamToName) do
-		local team = pair.key
-		local name = pair.value
-		index = index + 1
-
-		local vanillaTeamName = self.VanillaTeamList[team]
-		local configuration
-		if(vanillaTeamName) then 
-			configuration = self.script.mutator.configuration.GetString(vanillaTeamName.."FlagTextures")
 		else
-			configuration = self:findTexturesForExtraTeam(name, self.script.mutator.configuration.GetString("ExtraFlagTextures")) or ""
+			TeamToName = shuffleArray(TeamToName)
 		end
-
-		local texDatas = {}
 
 		self.commandContext = {
-			type = "flags",
-			useType = true
+			type = "meshes",
+			allowDupes = true
 		}
+		self:executeStringList(self.AssignedMeshes)
 
-		local results = self:executeStringList(configuration)
-		for _, _name in ipairs(results) do
-			_name = _name:upper()
-			local data = self:getData(self.commandContext.type, _name)
-			if(data) then
-				self:putDataForTeam(team, data)
-				table.insert(texDatas, data)
+		self.commandContext = {
+			type = "voices",
+			allowDupes = true
+		}
+		self:executeStringList(self.AssignedVoices)
+
+		-- Indexes will still work with enums, so do not worry about team
+		local index = -1
+
+		for _, pair in pairs(TeamToName) do
+			local team = pair.key
+			local name = pair.value
+			index = index + 1
+
+			local vanillaTeamName = self.VanillaTeamList[team]
+			local configuration
+			if(vanillaTeamName) then 
+				configuration = self.script.mutator.configuration.GetString(vanillaTeamName.."FlagTextures")
 			else
-				self:log(_name.." is an invalid flag! Did you name it incorrectly?")
+				configuration = self:findTexturesForExtraTeam(name, self.script.mutator.configuration.GetString("ExtraFlagTextures")) or ""
 			end
-		end
 
-		local firstTexData = texDatas[1]
-		local lastTexData = texDatas[#texDatas]
+			local texDatas = {}
 
-		if(firstTexData and lastTexData) then
-			local teamSpecific = (team == Team.Blue and "Team Panel") or (team == Team.Red and "Team Panel (1)") or ("MTB Scoreboard Column "..index)
-			if(self.ChangeTeamNamesToFlagName) then
-				local name = (firstTexData == lastTexData and firstTexData.teamName:upper()) or firstTexData.teamName:upper().." ALLIES"
+			self.commandContext = {
+				type = "flags",
+				useType = true
+			}
+
+			local results = self:executeStringList(configuration)
+			for _, _name in ipairs(results) do
+				_name = _name:upper()
+				local data = self:getData(self.commandContext.type, _name)
+				if(data) then
+					self:putDataForTeam(team, data)
+					table.insert(texDatas, data)
+				else
+					self:log(_name.." is an invalid flag! Did you name it incorrectly?")
+				end
+			end
+
+			local firstTexData = texDatas[1]
+			local lastTexData = texDatas[#texDatas]
+
+			if(firstTexData and lastTexData) then
+				local teamSpecific = (team == Team.Blue and "Team Panel") or (team == Team.Red and "Team Panel (1)") or ("MTB Scoreboard Column "..index)
+				if(self.ChangeTeamNamesToFlagName) then
+					local name = (firstTexData == lastTexData and firstTexData.teamName:upper()) or firstTexData.teamName:upper().." ALLIES"
+			
+					GameManager.SetTeamName(team, name)
+					GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific.."/Header Panel/Text Team").GetComponent(Text).text = name
+				end
 		
-				GameManager.SetTeamName(team, name)
-				GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific.."/Header Panel/Text Team").GetComponent(Text).text = name
-			end
-	
-			if(self.ChangeTeamColorToFlagColor) then
-				local color = firstTexData.teamColor or ColorScheme.GetTeamColor(team)
+				if(self.ChangeTeamColorToFlagColor) then
+					local color = firstTexData.teamColor or ColorScheme.GetTeamColor(team)
 
-				local keepLoopin = true
-				while(keepLoopin and self.AvoidDupeColors) do
-					local check = false
+					local keepLoopin = true
+					while(keepLoopin and self.AvoidDupeColors) do
+						local check = false
 
-					for _, _pair in pairs(TeamToName) do
-						local _team = _pair.key
-						if(_team ~= team) then
-							local otherTeamColor = ColorScheme.GetTeamColor(_team)
-							if(otherTeamColor.r == color.r and otherTeamColor.g == color.g and otherTeamColor.b == color.b) then
-								color.r = math.random(0, 255) / 255
-								color.g = math.random(0, 255) / 255
-								color.b = math.random(0, 255) / 255
-								check = true
-								break
+						for _, _pair in pairs(TeamToName) do
+							local _team = _pair.key
+							if(_team ~= team) then
+								local otherTeamColor = ColorScheme.GetTeamColor(_team)
+								if(otherTeamColor.r == color.r and otherTeamColor.g == color.g and otherTeamColor.b == color.b) then
+									color.r = math.random(0, 255) / 255
+									color.g = math.random(0, 255) / 255
+									color.b = math.random(0, 255) / 255
+									check = true
+									break
+								end
 							end
 						end
+
+						keepLoopin = check
 					end
 
-					keepLoopin = check
+					color = Color(color.r, color.g, color.b)
+					local funnyColor = Color(color.r * 255, color.g * 255, color.b * 255)
+					ColorScheme.SetTeamColor(team, (self.FunnyMode and funnyColor) or color)
+					color.a = 0.392
+					GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific.."/Header Panel").GetComponent(Image).color = color
 				end
 
-				color = Color(color.r, color.g, color.b)
-				local funnyColor = Color(color.r * 255, color.g * 255, color.b * 255)
-				ColorScheme.SetTeamColor(team, (self.FunnyMode and funnyColor) or color)
-				color.a = 0.392
-				GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific.."/Header Panel").GetComponent(Image).color = color
+				if(self.ChangeScoreboardToTeamFlag) then
+					local teamPanelImage = GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific).GetComponent(Image)
+					-- local a = teamPanelImage.color.a
+					teamPanelImage.material = self:createOrGetExistingMaterialFromTexture("UI", firstTexData.texture, nil, 1, teamPanelImage.material)
+					local color = Color(0.6, 0.6, 0.6, 0.5)
+					teamPanelImage.color = color
+				end
+
+				self.TextureForSpawn[team] = {texture=firstTexData.texture}
 			end
 
-			if(self.ChangeScoreboardToTeamFlag) then
-				local teamPanelImage = GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific).GetComponent(Image)
-				-- local a = teamPanelImage.color.a
-				teamPanelImage.material = self:createOrGetExistingMaterialFromTexture("UI", firstTexData.texture, nil, 1, teamPanelImage.material)
-				local color = Color(0.6, 0.6, 0.6, 0.5)
-				teamPanelImage.color = color
+			for _, capturePoint in pairs(self.Flags) do
+				if(capturePoint.owner == team) then
+					local texData = self:getAndIncrementRunnerUp(team)
+					if(texData) then
+						self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texData.texture, texData.overrideMaterialColor))
+					end
+				end
 			end
-
-			self.TextureForSpawn[team] = {texture=firstTexData.texture}
 		end
 
-		for _, capturePoint in pairs(self.Flags) do
-			if(capturePoint.owner == team) then
-				local texData = self:getAndIncrementRunnerUp(team)
-				if(texData) then
-					self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texData.texture, texData.overrideMaterialColor))
-				end
+		if(self.ApplyTextureToVehicles) then
+			for _, vehicle in ipairs(ActorManager.vehicles) do
+				self:onVehicleSpawned(vehicle)
 			end
 		end
 	end
 
-	if(self.ApplyTextureToVehicles) then
-		for _, vehicle in ipairs(ActorManager.vehicles) do
-			self:onVehicleSpawned(vehicle)
-		end
+	if(isMultiplayer() and isHost()) then
+		self:synchronizeAll()
+	end
+
+	if(isClient()) then
+		self.GameStarted = true -- clients might join at any time
+		self:sendPacketToServer({}, self.ReadyToSyncPacketID, true)
 	end
 end
 -- The two functions below are to handle compatiblity with old mutator packs
@@ -1018,7 +1212,7 @@ function MianFlagFramework:executeStringList(string)
 end
 
 function MianFlagFramework:findTexturesForExtraTeam(teamName, string)
-	for part in string:gmatch("[^/]+") do
+	for part in splitString(string, "/") do
 		if(part:sub(1, #teamName) == teamName) then
 			return part:sub(#teamName + 3)
 		end
@@ -1101,7 +1295,6 @@ function MianFlagFramework:seatDriver()
 end
 
 function MianFlagFramework:onVehicleSpawned(vehicle)
-	self:debug("Checking if "..vehicle.vehicleInfo.name.." passes the blacklist..")
 	if(not self:passesBlacklist(vehicle.vehicleInfo.name)) then
 		self:debug(vehicle.vehicleInfo.name.." does not pass the blacklist!")
 		return
@@ -1127,7 +1320,6 @@ function MianFlagFramework:onSwapWeapon(weapon, actor)
 
 	if not weapon or (actor.activeSeat and actor.activeSeat.hasActiveWeapon) then return end
 
-	self:debug("Checking if "..weapon.gameObject.name.." passes the blacklist..")
 	if(not self:passesBlacklist(weapon.gameObject.name)) then
 		self:debug(weapon.gameObject.name.." does not pass the blacklist!")
 		return
@@ -1153,6 +1345,7 @@ function MianFlagFramework:onActorSpawn(actor)
 
 	local team = actor.team
 	if(not team) then return end
+
 	local datas = (actor.isPlayer and self.PlayerData) or self.TeamToData[actor.team]
 
 	local texture = not actor.isPlayer and randomPercentage() <= self.ChanceInGroup and self.TextureForSpawn[team] and self.TextureForSpawn[team].texture
@@ -1232,17 +1425,26 @@ function MianFlagFramework:onActorSpawn(actor)
 		[SkillLevel.Elite] = 4
 	}
 	local count = skillToNumber[skillLevel]
+	local meshDatasToSend = {}
+
 	while(count > 0 and #randomizationPool > 0) do
 		count = count - 1
 		local random = math.random(1, #randomizationPool)
 		local meshData = randomizationPool[random]
+
 		self:addMeshDataToActor(actor, texture, meshData)
+
+		table.insert(meshDatasToSend, meshData.name)
 		table.remove(randomizationPool, random)
+	end
+
+	if(texture ~= nil and #meshDatasToSend > 0) then
+		self:sendPacketToEveryone( { actor.name, texture.name, table.unpack(meshDatasToSend) }, self.AssignMeshAndFlagToActorPacketID, true)
 	end
 
 	if(Extensions.Get("lovebites") and self.SetIndividualActorColor and texture) then
 		local data = self:getData("flags", texture.name)
-		if(data) then 
+		if(data) then
 			ColorSchemeExtensions.OverrideActorColor(actor, self:getData("flags", texture.name).teamColor)
 		end
 	end
@@ -1264,6 +1466,12 @@ function MianFlagFramework:addMeshDataToActor(actor, texture, meshData)
 end
 
 function MianFlagFramework:autoSetPointMaterial(capturePoint, newOwner)
+	if(isClient()) then
+		-- client is automatically sent flag data. The only thing it needs is the color to be manually set
+		self:sendPacketToServer({capturePoint.name}, self.GimmeMaterialColorPacketID, true)
+		return
+	end
+
 	local ownerToUse = self:getOwner(capturePoint)
 
 	if(not ownerToUse or not self.OverlayLabel) then
@@ -1298,6 +1506,7 @@ function MianFlagFramework:autoSetPointMaterial(capturePoint, newOwner)
 			self:debug("No textures to use for "..ColorScheme.FormatTeamColor(self.TeamToName[ownerToUse], ownerToUse, ColorVariant.Bright)..": Using DEFAULT")
 		end
 		if(capturePoint.flagRenderer ~= nil) then
+			self:sendPacketToEveryone({capturePoint.name, "DEFAULT"}, self.AssignFlagTexturePacketID, true)
 			capturePoint.flagRenderer.material.SetTexture("_MainTex", nil)
 			capturePoint.flagRenderer.material.name = "DEFAULT"
 		end
@@ -1325,12 +1534,13 @@ function MianFlagFramework:autoSetPointMaterial(capturePoint, newOwner)
 
 		self.TextureForSpawn[capturePoint] = nil
 	end
-	
-	self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texture))
+
+	self:sendPacketToEveryone({capturePoint.name, texture.name}, self.AssignFlagTexturePacketID, true)
+	self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texture, texData.overrideMaterialColor))
 end
 
 function MianFlagFramework:setPointMaterial(capturePoint, material)
-	local success = pcall(function() 
+	local success = pcall(function()
 		capturePoint.flagRenderer.material = material
 	end)
 	if(not success) then
