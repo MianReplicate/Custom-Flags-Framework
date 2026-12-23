@@ -22,6 +22,7 @@ This is a heavily modified version of the [custom flag framework](https://steamc
 - Custom flags now show during capture
 - Edit which team has what flags using the name of flags in the mutator config! No more having to go through different mutators to select what flag goes to where.
 - You can view installed mutators and their added flags by using the new "Flag Viewer" map. This lets you view the id and name of each flag and mutator.
+- Official RavenM support
 
 # How to add flags/accessories to teams
 - Find more information here on the [SYNTAX INFO](https://github.com/MianReplicate/Mian-Custom-Flags-Framework/blob/stable/SYNTAX-INFO.md)
