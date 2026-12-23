@@ -219,7 +219,7 @@ function MianFlagFramework:sendPacket(data, packetId, reliable)
 	if(isMultiplayer()) then
 		local success, errormsg = pcall(function()
 			local msg = self:serializePacket(data)
-			self:debug("Sending packet ["..self.packetIdsToNames[packetId].."]: ", msg)
+			self:debug("Sending packet ["..self.PacketIdsToNames[packetId].."]: ", msg)
 			OnlinePlayer.SendPacketToServer(msg, packetId, reliable)
 		end)
 
@@ -228,6 +228,17 @@ function MianFlagFramework:sendPacket(data, packetId, reliable)
 			self:error(errormsg)
 		end
 	end
+end
+
+function MianFlagFramework:queuePacketsForPlayers(key, data, packetId)
+	if(isClient()) then
+		self:warn("Client tried sending data to other people!")
+		return
+	end
+
+	self.QueuedPackets[packetId] = self.QueuedPackets[packetId] or {added = 0.15, data = {}}
+	self.QueuedPackets[packetId].added = 0.15
+	self.QueuedPackets[packetId].data[key] = data
 end
 
 function MianFlagFramework:sendPacketToNullablePlayer(data, packetId, reliable, playerName)
@@ -264,7 +275,7 @@ function MianFlagFramework:onPacketReceived(packetId, data)
 
 		local args = self:deserializePacket(data)
 		if(self.DebugMode) then
-			self:debug("Received packet ["..self.packetIdsToNames[packetId].."]: ", createPrintableTable(args))
+			self:debug("Received packet ["..self.PacketIdsToNames[packetId].."]: ", createPrintableTable(args))
 		end
 
 		if(isClient() and (args[1] ~= "*" and args[1] ~= Player.actor.name)) then
@@ -274,7 +285,7 @@ function MianFlagFramework:onPacketReceived(packetId, data)
 		end
 
 		table.remove(args, 1)
-		self.packets[packetId][(isHost() and 1) or 2](table.unpack(args))
+		self.Packets[packetId][(isHost() and 1) or 2](table.unpack(args))
 	end)
 end
 
@@ -475,7 +486,7 @@ function MianFlagFramework:Awake()
 		GameEventsOnline.onReceivePacket.AddListener(self, "onPacketReceived")
 	end
 
-	self.version = "3.1.0"
+	self.version = "3.1.1"
 	self.gameObject.name = "Custom Flag Framework"
 	self.Flags = ActorManager.capturePoints
 
@@ -544,15 +555,15 @@ function MianFlagFramework:Awake()
 
 	}
 
-	self.commandContext = {
+	self.CommandContext = {
 		type = nil,
 		allowDupes = false
 	}
 
-	self.runnableStringCommands = {
+	self.RunnableStringCommands = {
 		-- All commands below must be synchronized for clients for other features to work properly
 		VOICE = function(flags, voices)
-			if(self.commandContext.type ~= "voices") then
+			if(self.CommandContext.type ~= "voices") then
 				error("VOICE command cannot be used in this field!")
 			end
 			if(#voices <= 0) then self:log("No voices given for flags to use") return end
@@ -562,7 +573,7 @@ function MianFlagFramework:Awake()
 			end
 		end,
 		TEAMCOLOR = function(flags, color)
-			if(self.commandContext.list ~= "flags") then return nil end
+			if(self.CommandContext.list ~= "flags") then return nil end
 
 			local newColor = Color(tonumber(color[1])/255, tonumber(color[2])/255, tonumber(color[3])/255)
 			for _, flagName in ipairs(flags) do
@@ -571,7 +582,7 @@ function MianFlagFramework:Awake()
 			end
 		end,
 		FLAGCOLOR = function(flags, color)
-			if(self.commandContext.list ~= "flags") then return nil end
+			if(self.CommandContext.list ~= "flags") then return nil end
 
 			local newColor = Color(tonumber(color[1])/255, tonumber(color[2])/255, tonumber(color[3])/255)
 			for _, flagName in ipairs(flags) do
@@ -582,7 +593,7 @@ function MianFlagFramework:Awake()
 
 		-- THE BELOW COMMANDS ARE HANDLED AUTOMATICALLY BY THE SERVER AND DO NOT NEED TO BE SYNCHRONIZED
 		ACCESSORY = function(flags, meshes)
-			if(self.commandContext.type ~= "meshes") then
+			if(self.CommandContext.type ~= "meshes") then
 				error("ACCESSORY command cannot be used in this field!")
 			end
 
@@ -670,13 +681,13 @@ function MianFlagFramework:Awake()
 		end,
 		ALL = function(mutatorIds)
 			local names = {}
-			local type = self.commandContext.useTypes and self.commandContext.type
+			local type = self.CommandContext.useTypes and self.CommandContext.type
 			local unusedDatas = self:getAllNonUsedDatas(type)
 			for _, mutatorId in ipairs(mutatorIds) do
 				local datas = self:getDatasFromMutator(type, mutatorId)
 				if(datas) then
 					for name, _ in pairs(datas) do
-						if(not unusedDatas or self.commandContext.allowDupes or unusedDatas[name]) then
+						if(not unusedDatas or self.CommandContext.allowDupes or unusedDatas[name]) then
 							table.insert(names, name)
 						end
 					end
@@ -693,9 +704,9 @@ function MianFlagFramework:Awake()
 			end
 
 			local randomizationPool = {}
-			local unusedDatas = self:getAllNonUsedDatas(self.commandContext.useTypes and self.commandContext.type)
+			local unusedDatas = self:getAllNonUsedDatas(self.CommandContext.useTypes and self.CommandContext.type)
 			for _, name in ipairs(datas) do
-				if(not unusedDatas or self.commandContext.allowDupes or unusedDatas[name]) then
+				if(not unusedDatas or self.CommandContext.allowDupes or unusedDatas[name]) then
 					table.insert(randomizationPool, name)
 				end
 			end
@@ -715,7 +726,7 @@ function MianFlagFramework:Awake()
 			return names
 		end,
 		TEAMNAME = function(flags, name)
-			if(self.commandContext.type ~= "flags") then return nil end
+			if(self.CommandContext.type ~= "flags") then return nil end
 
 			name = name[1]
 			for _, flagName in ipairs(flags) do
@@ -725,7 +736,7 @@ function MianFlagFramework:Awake()
 		end
 	}
 
-	self.packetNames = {
+	self.PacketNames = {
 		["AssignFlagTexture"] = 249,
 		["AssignMeshAndFlagToActor"] = 250,
 		["ReadyToSync"] = 251,
@@ -738,15 +749,15 @@ function MianFlagFramework:Awake()
 		["SyncTeamDatas"] = 258
 	}
 
-	self.packetIdsToNames = {}
+	self.PacketIdsToNames = {}
 
-	for packetName, packetId in pairs(self.packetNames) do
+	for packetName, packetId in pairs(self.PacketNames) do
 		self[packetName.."PacketID"] = packetId
-		self.packetIdsToNames[packetId] = packetName
+		self.PacketIdsToNames[packetId] = packetName
 	end
 
 	-- first function = server, second function = client
-	self.packets = {
+	self.Packets = {
 		[self.SyncTeamDatasPacketID] = {
 			function() end,
 			function(datas)
@@ -874,8 +885,8 @@ function MianFlagFramework:Awake()
 						return
 					end
 
-					if(data.newOwner) then
-						self:overrideFlagTakenOverlay(capturePoint, data.newOwner, texData)
+					if(data.pendingOwner) then
+						self:overrideFlagTakenOverlayIfCaptured(capturePoint, self.NamesToTeam[data.pendingOwner], texData)
 					end
 					self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texData.texture, texData.overrideMaterialColor))
 				end
@@ -932,6 +943,8 @@ function MianFlagFramework:Awake()
 		}
 	}
 
+	self.QueuedPackets = {}
+
 	for team, name in pairs(self.TeamToName) do
 		self.TeamToActors[team] = {}
 		self.NamesToTeam[name] = team
@@ -952,7 +965,7 @@ function MianFlagFramework:Awake()
 end
 
 function MianFlagFramework:Start()
-	self:log("Starting framework version "..self.version)
+	self:log("Starting the custom flags framework!")
 	self.json = self.targets.Json.self
 	self:TestJson()
 
@@ -1045,13 +1058,13 @@ function MianFlagFramework:Start()
 			TeamToName = shuffleArray(TeamToName)
 		end
 
-		self.commandContext = {
+		self.CommandContext = {
 			type = "meshes",
 			allowDupes = true
 		}
 		self:executeStringList(self.AssignedMeshes)
 
-		self.commandContext = {
+		self.CommandContext = {
 			type = "voices",
 			allowDupes = true
 		}
@@ -1075,7 +1088,7 @@ function MianFlagFramework:Start()
 
 			local texDatas = {}
 
-			self.commandContext = {
+			self.CommandContext = {
 				type = "flags",
 				useType = true
 			}
@@ -1083,7 +1096,7 @@ function MianFlagFramework:Start()
 			local results = self:executeStringList(configuration)
 			for _, _name in ipairs(results) do
 				_name = _name:upper()
-				local data = self:getData(self.commandContext.type, _name)
+				local data = self:getData(self.CommandContext.type, _name)
 				if(data) then
 					self:putDataForTeam(team, data)
 					table.insert(texDatas, data)
@@ -1163,6 +1176,8 @@ function MianFlagFramework:Start()
 	if(isClient()) then
 		self:sendPacketToServer({}, self.ReadyToSyncPacketID, true)
 	end
+
+	self:log("Finished setting up! The current version is ", self.version)
 end
 
 function MianFlagFramework:applyTeamName(team, teamSpecific, name)
@@ -1445,7 +1460,7 @@ function MianFlagFramework:validateConfiguration(config)
 	local results, hasFailedSomewhere = self:executeStringList(config)
 	for _, _name in ipairs(results) do
 		_name = _name:upper()
-		local data = self:getData(self.commandContext.type, _name)
+		local data = self:getData(self.CommandContext.type, _name)
 		if(not data) then
 			self:log(_name.." is an invalid flag! Did you name it incorrectly?")
 			hasFailedSomewhere = true
@@ -1459,7 +1474,7 @@ function MianFlagFramework:executeCommandFromSyntax(syntax)
 	local _, endIndex, command = syntax:find("([^:]+)")
 	local argStrings = syntax:sub(endIndex+2)
 
-	local commandFunction = self.runnableStringCommands[command]
+	local commandFunction = self.RunnableStringCommands[command]
 	if(commandFunction) then
 		local args = {}
 		for _, arg in ipairs(findArgResults(argStrings)) do
@@ -1529,6 +1544,18 @@ function MianFlagFramework:findTexturesForExtraTeam(teamName, string)
 end
 
 function MianFlagFramework:Update()
+	for packetType, metadata in pairs(self.QueuedPackets) do
+		if(metadata.added) then
+			metadata.added = metadata.added - Time.deltaTime
+			if(metadata.added <= 0) then
+				self.QueuedPackets[packetType] = nil
+
+				local flattenedData = metadata.data
+				self:sendPacketToNullablePlayer( {flattenedData} , packetType, true)
+			end
+		end
+	end
+
 	for team, teamTexture in pairs(self.TextureForSpawn) do
 		if(teamTexture.added) then
 			teamTexture.added = teamTexture.added - Time.deltaTime
@@ -1763,7 +1790,7 @@ function MianFlagFramework:onActorSpawn(actor)
 	end
 
 	if(texture) then
-		self:sendPacketToNullablePlayer( { {[actor.name]={textureName=texture.name, meshNames=meshDatasToSend} }}, self.AssignMeshAndFlagToActorPacketID, true)
+		self:queuePacketsForPlayers(actor.name, {textureName=texture.name, meshNames=meshDatasToSend}, self.AssignMeshAndFlagToActorPacketID)
 	end
 
 	self:handleAdditionalActorWork(actor, texture)
@@ -1782,12 +1809,10 @@ function MianFlagFramework:addMeshDataToActor(actor, texture, meshData)
 	actor.AddAccessory(meshData.mesh, materials)
 end
 
-function MianFlagFramework:overrideFlagTakenOverlay(capturePoint, newOwner, texData)
-	local ownerToUse = self:getBecomingOwner(capturePoint)
-
-	-- assumes newOwner is a string because this is called on clients too
-	if(newOwner == self.TeamToName[ownerToUse]) then
-		-- This means that the capture point was neutralized
+function MianFlagFramework:overrideFlagTakenOverlayIfCaptured(capturePoint, pendingOwner, texData)
+	local currentOwner = capturePoint.owner
+	if(pendingOwner == currentOwner) then
+		-- This means that the capture point was captured
 		if(self.OverlayLabel.activeSelf) then
 			local textComponent = self.OverlayLabel.GetComponent(Text)
 			local _, endI = textComponent.text:find("</color>")
@@ -1795,22 +1820,21 @@ function MianFlagFramework:overrideFlagTakenOverlay(capturePoint, newOwner, texD
 			local endingString = textComponent.text:sub(endI+1)
 
 			local displayName = (self.ChangeTeamNamesToFlagName and texData.teamName) or nameString
-			local tColor = (self.ChangeTeamColorToFlagColor and texData.teamColor) or ColorScheme.GetTeamColor(newOwner)
+			local tColor = (self.ChangeTeamColorToFlagColor and texData.teamColor) or ColorScheme.GetTeamColor(pendingOwner)
 			local color = Color(tColor.r, tColor.g, tColor.b)
 			local colorTag = ColorScheme.RichTextColorTag(color)
 			local stringToUse = colorTag..displayName.."</color>"..endingString
 
 			textComponent.text = stringToUse
 		end
-
-		self.TextureForSpawn[capturePoint] = nil
 	end
 end
 
 function MianFlagFramework:autoSetPointMaterial(capturePoint)
-	local ownerToUse = self:getBecomingOwner(capturePoint)
+	local pendingOwner = capturePoint.pendingOwner
+	local currentOwner = capturePoint.owner
 
-	if(not ownerToUse or not self.OverlayLabel) then
+	if(not pendingOwner or not self.OverlayLabel) then
 		return -- prob just game restarting or smth
 	end
 
@@ -1819,32 +1843,32 @@ function MianFlagFramework:autoSetPointMaterial(capturePoint)
 		return
 	end
 
-	local datas = self.TeamToData[ownerToUse]
+	local datas = self.TeamToData[pendingOwner]
 	local texture
 
 	if(capturePoint.flagRenderer
 	and capturePoint.flagRenderer.material
 	and capturePoint.flagRenderer.material.mainTexture
-	and (datas.flags[capturePoint.flagRenderer.material.mainTexture.name] or (ownerToUse == Player.actor.team and self.PlayerData.flags[capturePoint.flagRenderer.material.mainTexture.name]))) then
+	and (datas.flags[capturePoint.flagRenderer.material.mainTexture.name] or (pendingOwner == Player.actor.team and self.PlayerData.flags[capturePoint.flagRenderer.material.mainTexture.name]))) then
 		texture = capturePoint.flagRenderer.material.mainTexture
 	end
 
-	local friendlyActor = self:findFirstFriendlyActorWithinCapturePoint(capturePoint)
-	if(friendlyActor and friendlyActor.squad) then
-		friendlyActor = friendlyActor.squad.leader or friendlyActor
+	local capturingActor = self:findFirstCapturingActorWithinCapturePoint(capturePoint)
+	if(capturingActor and capturingActor.squad) then
+		capturingActor = capturingActor.squad.leader or capturingActor
 	end
 
 	local randomNum = math.random(1, #datas.flagsArray)
-	if(ownerToUse ~= Team.Neutral) then
+	if(pendingOwner ~= Team.Neutral) then
 		texture = texture
-		or (friendlyActor and self.ActorsToTexture[friendlyActor])
+		or (capturingActor and self.ActorsToTexture[capturingActor])
 		or (self.ActorsSpawnedYet and datas.flagsArray[randomNum] and datas.flagsArray[randomNum].texture)
-		or (self:getRunnerUp(ownerToUse) and self:getAndIncrementRunnerUp(ownerToUse).texture)
+		or (self:getRunnerUp(pendingOwner) and self:getAndIncrementRunnerUp(pendingOwner).texture)
 	end
 
 	if(not texture) then
-		if(self.RegisteringPacks and ownerToUse ~= Team.Neutral) then
-			self:debug("No textures to use for "..ColorScheme.FormatTeamColor(self.TeamToName[ownerToUse], ownerToUse, ColorVariant.Bright)..": Using DEFAULT")
+		if(self.RegisteringPacks and pendingOwner ~= Team.Neutral) then
+			self:debug("No textures to use for "..ColorScheme.FormatTeamColor(self.TeamToName[pendingOwner], pendingOwner, ColorVariant.Bright)..": Using DEFAULT")
 		end
 		if(capturePoint.flagRenderer ~= nil) then
 			capturePoint.flagRenderer.material.SetTexture("_MainTex", nil)
@@ -1854,13 +1878,10 @@ function MianFlagFramework:autoSetPointMaterial(capturePoint)
 	end
 
 	local texData = self:getData("flags", texture.name)
-
-	-- changed to name to make it easier to serialize
-	ownerToUse = self.TeamToName[ownerToUse]
-	self:overrideFlagTakenOverlay(capturePoint, ownerToUse, texData)
+	self:overrideFlagTakenOverlayIfCaptured(capturePoint, pendingOwner, texData)
 	self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texture, texData.overrideMaterialColor))
 
-	self:sendPacketToNullablePlayer({ {[capturePoint.name] = {newOwner=ownerToUse,textureName=texData.name}} }, self.AssignFlagTexturePacketID, true)
+	self:sendPacketToNullablePlayer({ {[capturePoint.name] = {pendingOwner=self.TeamToName[pendingOwner],textureName=texData.name}} }, self.AssignFlagTexturePacketID, true)
 end
 
 function MianFlagFramework:setPointMaterial(capturePoint, material)
@@ -1874,10 +1895,6 @@ function MianFlagFramework:setPointMaterial(capturePoint, material)
 		end
 		self:log("<color=#FF0000>Failed to change "..capturePoint.name:upper().."'s flag!</color>")
 	end
-end
-
-function MianFlagFramework:getBecomingOwner(capturePoint)
-	return capturePoint.pendingOwner or capturePoint.owner
 end
 
 function MianFlagFramework:getMutatorMetadata(list, name)
@@ -1940,11 +1957,11 @@ function MianFlagFramework:getMutatorsWithType(type, exclude)
 	return mutatorPacks
 end
 
-function MianFlagFramework:findFirstFriendlyActorWithinCapturePoint(capturePoint)
-	local team = self:getBecomingOwner(capturePoint)
-	if(not team or team == Team.Neutral) then return end
+function MianFlagFramework:findFirstCapturingActorWithinCapturePoint(capturePoint)
+	local capturingTeam = capturePoint.pendingOwner
+	if(not capturingTeam or capturingTeam == Team.Neutral) then return end
 
-	local toUse = self.TeamToActors[team]
+	local toUse = self.TeamToActors[capturingTeam]
 	for _, actor in ipairs(toUse) do
 		if(actor.currentCapturePoint == capturePoint) then
 			return actor
