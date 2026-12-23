@@ -166,6 +166,21 @@ local function getLengthOfDict(dict)
 	return count;
 end
 
+local function createPrintableTable(aTable)
+	local toPrint = "{"
+
+	for key, value in pairs(aTable) do
+		if(type(value) ~= "table") then
+			toPrint = toPrint..key.."="..value..","
+		else
+			toPrint = toPrint..key.."="..createPrintableTable(value)..","
+		end
+	end
+
+	toPrint = toPrint:sub(1, #toPrint - 1).."}"
+	return toPrint
+end
+
 local function getTeams()
 	if(Extensions.Get("lovebites")) then
 		return MultiTeamBattleDataExtensions.GetTeams()
@@ -191,53 +206,41 @@ local function isClient()
 end
 
 function MianFlagFramework:serializePacket(tableData)
-	local msg = ""
-	for i, item in ipairs(tableData) do
-		msg = msg..item
-		if(i ~= #tableData) then
-			msg = msg..";;"
-		end
-	end
-
-	self:debug("Serialized:", msg)
+	local msg = self.json:encode(tableData, { indent = true })
 	return msg
 end
 
 function MianFlagFramework:deserializePacket(stringData)
-	local msg = splitString(stringData, ";;")
-
-	self:debug("Deserialized:", table.concat(msg, ";;"))
+	local msg, pos, err = self.json:decode(stringData, 1, nil)
 	return msg
 end
 
-function MianFlagFramework:sendPacket(data, packetType, reliable)
+function MianFlagFramework:sendPacket(data, packetId, reliable)
 	if(isMultiplayer()) then
-		self:debug("Sending packet type:", packetType)
-		OnlinePlayer.SendPacketToServer(self:serializePacket(data), packetType, reliable)
+		local success, errormsg = pcall(function()
+			local msg = self:serializePacket(data)
+			self:debug("Sending packet ["..self.packetIdsToNames[packetId].."]: ", msg)
+			OnlinePlayer.SendPacketToServer(msg, packetId, reliable)
+		end)
+
+		if(not success) then
+			self:warn("Failed to send packet id: "..packetId)
+			self:error(errormsg)
+		end
 	end
 end
 
-function MianFlagFramework:sendPacketToPlayer(playerActor, data, packetType, reliable)
+function MianFlagFramework:sendPacketToNullablePlayer(data, packetId, reliable, playerName)
 	if(isClient()) then
 		self:warn("Client tried sending data to other people!")
 		return
 	end
 
-	table.insert(data, 1, playerActor.name)
-	self:sendPacket(data, packetType, reliable)
+	table.insert(data, 1, playerName or "*")
+	self:sendPacket(data, packetId, reliable)
 end
 
-function MianFlagFramework:sendPacketToEveryone(data, packetType, reliable)
-	if(isClient()) then
-		self:warn("Client tried sending data to other people!")
-		return
-	end
-
-	table.insert(data, 1, "*")
-	self:sendPacket(data, packetType, reliable)
-end
-
-function MianFlagFramework:sendPacketToServer(data, packetType, reliable)
+function MianFlagFramework:sendPacketToServer(data, packetId, reliable)
 	if(isHost()) then
 		self:warn("Host tried sending data to server!")
 		return
@@ -245,92 +248,138 @@ function MianFlagFramework:sendPacketToServer(data, packetType, reliable)
 
 	table.insert(data, 1, "SERVER")
 	table.insert(data, 2, Player.actor.name)
-	self:sendPacket(data, packetType, reliable)
+	self:sendPacket(data, packetId, reliable)
 end
 
-function MianFlagFramework:onPacketReceived(packetType, data)
+function MianFlagFramework:onPacketReceived(packetId, data)
 	self.script.StartCoroutine(function()
 		while(not self.GameStarted) do
+			if(packetId == self.ReadyToSyncPacketID) then
+				return -- the server will synchronize everyone when it is ready
+			end
+
 			self:log("Received packet but framework is not finished loading yet!")
 			coroutine.yield(WaitForSeconds(0.2))
 		end
 
 		local args = self:deserializePacket(data)
-
-		if(isHost() and args[1] == "SERVER") then -- for host
-			self:debug("Received packet type:", packetType)
-			local player = args[2]
-
-			if(packetType == self.ReadyToSyncPacketID) then
-				self:synchronizeAll(OnlinePlayer.GetPlayerFromName(player))
-			elseif(packetType == self.GimmeMaterialColorPacketID) then
-				local capturePoint = self.NamesToCapturePoints[args[3]]
-
-				if(capturePoint and capturePoint.flagRenderer and capturePoint.flagRenderer.material and capturePoint.flagRenderer.material.mainTexture) then
-					local color = capturePoint.flagRenderer.material.color
-
-					self:sendPacketToPlayer(OnlinePlayer.GetPlayerFromName(player), {capturePoint.name, color.r, color.g, color.b, color.a}, self.GimmeMaterialColorPacketID, true)
-				end
-			end
-		elseif(args[1] == "*" or args[1] == Player.actor.name) then -- for client
-			self:debug("Received packet type:", packetType)
-
-			if(packetType == self.AssignFlagTexturePacketID) then
-				local capturePoint = self.NamesToCapturePoints[args[2]]
-
-				if(args[3] == "DEFAULT") then
-					capturePoint.flagRenderer.material.SetTexture("_MainTex", nil)
-					capturePoint.flagRenderer.material.name = "DEFAULT"
-					return
-				end
-				local texData = self:getData("flags", args[3])
-
-				self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texData.texture, texData.overrideMaterialColor))
-			elseif(packetType == self.AssignMeshAndFlagToActorPacketID) then
-				local actorName = args[2]
-				local textureName = args[3]
-				local meshes = {}
-
-				local i = 4
-				repeat
-					table.insert(meshes, self:getData("meshes", args[i]).mesh)
-					i = i + 1
-				until i > #args
-
-				local actor = self.NamesToActors[actorName]
-				local texture = self:getData("flags", textureName).texture
-				
-				for _, mesh in ipairs(meshes) do 
-					self:addMeshDataToActor(actor, texture, mesh)
-				end
-			elseif(packetType == self.GimmeMaterialColorPacketID) then
-				local capturePoint = self.NamesToCapturePoints[args[2]]
-
-				if(capturePoint and capturePoint.flagRenderer and capturePoint.flagRenderer.material and capturePoint.flagRenderer.material.mainTexture) then
-					local color = Color(args[3], args[4], args[5], args[6])
-
-					capturePoint.flagRenderer.material.color = color
-					self:debug("Adjusted color manually for ", capturePoint.name)
-				end
-			end
+		if(self.DebugMode) then
+			self:debug("Received packet ["..self.packetIdsToNames[packetId].."]: ", createPrintableTable(args))
 		end
+
+		if(isClient() and (args[1] ~= "*" and args[1] ~= Player.actor.name)) then
+			return
+		elseif(isHost() and args[1] ~= "SERVER") then
+			return
+		end
+
+		table.remove(args, 1)
+		self.packets[packetId][(isHost() and 1) or 2](table.unpack(args))
 	end)
 end
 
+function MianFlagFramework:onPlayerDisconnect(actor)
+	self.script.RemoveValueMonitor("monitorActiveWeapon", "onSwapWeapon", actor)
+end
+
 function MianFlagFramework:synchronizeAll(actor)
+	-- synchronize actors with their corresponding textures
+	local assignMeshAndFlagToActorData = {}
+
+	for actor, texture in pairs(self.ActorsToTexture) do
+		assignMeshAndFlagToActorData[actor.name] = {textureName=texture.name,meshNames={}}
+	end
+
+	-- synchronize flags already captured
+	local assignFlagTextureData = {}
+
 	for _, flag in ipairs(self.Flags) do
 		if(flag and flag.flagRenderer and flag.flagRenderer.material and flag.flagRenderer.material.mainTexture) then
 			local flagName = flag.name
 			local textureName = flag.flagRenderer.material.mainTexture.name
-			local data = {flagName, textureName}
 
-			if(actor) then
-				self:sendPacketToPlayer(actor, data, self.AssignFlagTexturePacketID, true)
-			else
-				self:sendPacketToEveryone(data, self.AssignFlagTexturePacketID, true)
+			assignFlagTextureData[flagName] = {textureName=textureName}
+		end
+	end
+
+	local teamPanelToColorData = {}
+
+	for teamPanel, pair in pairs(self.TeamPanelToColor) do
+		local team = pair[1]
+		local color = pair[2]
+
+		teamPanelToColorData[teamPanel] = {
+			name = self.TeamToName[team],
+			r = color.r,
+			g = color.g,
+			b = color.b,
+			a = color.a
+		}
+	end
+
+	local teamPanelToNameData = {}
+
+	for teamPanel, pair in pairs(self.TeamPanelToName) do
+		local team = pair[1]
+		local newName = pair[2]
+
+		teamPanelToNameData[teamPanel] = {
+			name = self.TeamToName[team],
+			displayName = newName
+		}
+	end
+
+	local teamPanelToMaterialData = {}
+	for teamPanel, texData in pairs(self.TeamPanelToMaterial) do
+		teamPanelToMaterialData[teamPanel] = texData.name
+	end
+
+	local flagsToTeamColorsData = {}
+	local flagsToMatColorData = {}
+
+	for flagName, texData in pairs(self:getDatas("flags")) do
+		local teamColor = texData.teamColor
+		if(teamColor) then
+			flagsToTeamColorsData[flagName] = {r = teamColor.r, g = teamColor.g, b = teamColor.b, a = teamColor.a}
+		end
+
+		local matColor = texData.overrideMaterialColor
+		if(matColor) then
+			flagsToMatColorData[flagName] = {r = matColor.r, g = matColor.g, b = matColor.b, a = matColor.a}
+		end
+	end
+
+	local teamToData = {}
+	for team, types in pairs(self.TeamToData) do
+		local teamName = self.TeamToName[team]
+		teamToData[teamName] = {}
+
+		for name, datas in pairs(types) do
+			if(name == "flags" or name == "meshes") then
+				teamToData[teamName][name] = {}
+				for dataName, _ in pairs(datas) do
+					table.insert(teamToData[teamName][name], dataName)
+				end
 			end
 		end
 	end
+
+	local name
+	if(actor) then
+		name = actor.name
+	end
+
+	self:sendPacketToNullablePlayer({assignFlagTextureData}, self.AssignFlagTexturePacketID, true, name)
+	self:sendPacketToNullablePlayer({assignMeshAndFlagToActorData}, self.AssignMeshAndFlagToActorPacketID, true, name)
+	self:sendPacketToNullablePlayer({self.FlagToVoices}, self.AssignVoiceToFlagPacketID, true, name)
+	self:sendPacketToNullablePlayer({teamPanelToMaterialData}, self.ChangeScoreboardToFlagTexturePacketID, true, name)
+	self:sendPacketToNullablePlayer({teamPanelToNameData}, self.ChangeTeamNameToFlagPacketID, true, name)
+	self:sendPacketToNullablePlayer({teamPanelToColorData}, self.ChangeTeamColorToFlagPacketID, true, name)
+	self:sendPacketToNullablePlayer({flagsToTeamColorsData}, self.AssignTeamColorToFlagPacketID, true, name)
+	self:sendPacketToNullablePlayer({flagsToMatColorData}, self.AssignMaterialColorToFlagPacketID, true, name)
+	self:sendPacketToNullablePlayer({teamToData}, self.SyncTeamDatasPacketID, true, name)
+
+	-- meshes do not get synchronized on startup due to complexity required
 end
 
 function MianFlagFramework:passesBlacklist(nameToMatch)
@@ -392,10 +441,42 @@ function MianFlagFramework:canBeReplacedWithFlagTexture(material)
 	end
 end
 
+function MianFlagFramework:TestJson()
+	self:debug("Testing json module")
+
+	local tbl = {
+		animals = { "dog", "cat", "aardvark" },
+		instruments = { "violin", "trombone", "theremin" },
+		bugs = self.json.null,
+		trees = nil
+	}
+
+	local str = self.json:encode(tbl, { indent = true })
+	self:debug("Encoded: ", str)
+
+	local obj, pos, err = self.json:decode (str, 1, nil)
+
+	if err then
+		self:debug("Error: ", err)
+	else
+		self:debug("Decoded: ")
+		for name, member in pairs(obj) do
+			self:debug(name.." ", table.unpack(member))
+		end
+	end
+
+	self:debug("Finished testing json")
+end
+
 function MianFlagFramework:Awake()
-	self.version = "3.0.5"
+	if(isMultiplayer()) then
+		self:log("I see that you are in multiplayer... have fun, bugs be ahoy! You are the "..((isHost() and "Host") or "Client"))
+
+		GameEventsOnline.onReceivePacket.AddListener(self, "onPacketReceived")
+	end
+
+	self.version = "3.1.0"
 	self.gameObject.name = "Custom Flag Framework"
-	self.Actors = ActorManager.actors
 	self.Flags = ActorManager.capturePoints
 
 	local config = self.script.mutator.configuration
@@ -419,10 +500,6 @@ function MianFlagFramework:Awake()
 	self.SetIndividualActorColor = config.GetBool("SetActorColorToFlagColor")
 	self.Blacklist = config.GetString("Blacklist")
 	self.IsWhitelist = config.GetBool("IsWhitelist")
-	self.AssignFlagTexturePacketID = 250
-	self.AssignMeshAndFlagToActorPacketID = 249
-	self.ReadyToSyncPacketID = 248
-	self.GimmeMaterialColorPacketID = 251
 	self.IsCloth = self.targets.IsCloth
 	self.TemplateMaterial = self.targets.TemplateMaterial
 	self.RegisteringPacks = false
@@ -446,7 +523,6 @@ function MianFlagFramework:Awake()
 
 	self.TeamToActors = {}
 	self.NamesToCapturePoints = {}
-	self.NamesToActors = {}
 	self.ActorsToStoredMeshRenderer = {}
 
 	self.TextureForSpawn = {}
@@ -462,14 +538,11 @@ function MianFlagFramework:Awake()
 
 	self.VanillaTeamList = {[Team.Blue] = "Blue",[Team.Red] = "Red"}
 	self.TeamToName = getTeams()
+	self.NamesToTeam = {}
 
 	self.TeamVoiceMutators = {
 
 	}
-
-	for team, _ in pairs(self.TeamToName) do
-		self.TeamToActors[team] = {}
-	end
 
 	self.commandContext = {
 		type = nil,
@@ -477,8 +550,9 @@ function MianFlagFramework:Awake()
 	}
 
 	self.runnableStringCommands = {
+		-- All commands below must be synchronized for clients for other features to work properly
 		VOICE = function(flags, voices)
-			if(self.commandContext.type ~= "voices") then 
+			if(self.commandContext.type ~= "voices") then
 				error("VOICE command cannot be used in this field!")
 			end
 			if(#voices <= 0) then self:log("No voices given for flags to use") return end
@@ -487,6 +561,26 @@ function MianFlagFramework:Awake()
 				self.FlagToVoices[flag:upper()] = voices[1]
 			end
 		end,
+		TEAMCOLOR = function(flags, color)
+			if(self.commandContext.list ~= "flags") then return nil end
+
+			local newColor = Color(tonumber(color[1])/255, tonumber(color[2])/255, tonumber(color[3])/255)
+			for _, flagName in ipairs(flags) do
+				local texData = self:getData("flags", flagName)
+				texData.teamColor = newColor
+			end
+		end,
+		FLAGCOLOR = function(flags, color)
+			if(self.commandContext.list ~= "flags") then return nil end
+
+			local newColor = Color(tonumber(color[1])/255, tonumber(color[2])/255, tonumber(color[3])/255)
+			for _, flagName in ipairs(flags) do
+				local texData = self:getData("flags", flagName)
+				texData.overrideMaterialColor = newColor
+			end
+		end,
+
+		-- THE BELOW COMMANDS ARE HANDLED AUTOMATICALLY BY THE SERVER AND DO NOT NEED TO BE SYNCHRONIZED
 		ACCESSORY = function(flags, meshes)
 			if(self.commandContext.type ~= "meshes") then
 				error("ACCESSORY command cannot be used in this field!")
@@ -628,26 +722,220 @@ function MianFlagFramework:Awake()
 				local texData = self:getData("flags", flagName)
 				texData.teamName = name
 			end
-		end,
-		TEAMCOLOR = function(flags, color)
-			if(self.commandContext.list ~= "flags") then return nil end
-
-			local newColor = Color(tonumber(color[1])/255, tonumber(color[2])/255, tonumber(color[3])/255)
-			for _, flagName in ipairs(flags) do
-				local texData = self:getData("flags", flagName)
-				texData.teamColor = newColor
-			end
-		end,
-		FLAGCOLOR = function(flags, color)
-			if(self.commandContext.list ~= "flags") then return nil end
-
-			local newColor = Color(tonumber(color[1])/255, tonumber(color[2])/255, tonumber(color[3])/255)
-			for _, flagName in ipairs(flags) do
-				local texData = self:getData("flags", flagName)
-				texData.overrideMaterialColor = newColor
-			end
 		end
 	}
+
+	self.packetNames = {
+		["AssignFlagTexture"] = 249,
+		["AssignMeshAndFlagToActor"] = 250,
+		["ReadyToSync"] = 251,
+		["AssignTeamColorToFlag"] = 252,
+		["AssignMaterialColorToFlag"] = 253,
+		["AssignVoiceToFlag"] = 254,
+		["ChangeScoreboardToFlagTexture"] = 255,
+		["ChangeTeamColorToFlag"] = 256,
+		["ChangeTeamNameToFlag"] = 257,
+		["SyncTeamDatas"] = 258
+	}
+
+	self.packetIdsToNames = {}
+
+	for packetName, packetId in pairs(self.packetNames) do
+		self[packetName.."PacketID"] = packetId
+		self.packetIdsToNames[packetId] = packetName
+	end
+
+	-- first function = server, second function = client
+	self.packets = {
+		[self.SyncTeamDatasPacketID] = {
+			function() end,
+			function(datas)
+				for teamName, dataSets in pairs(datas) do
+					local team = self.NamesToTeam[teamName]
+
+					for type, names in pairs(dataSets) do
+						for _, name in ipairs(names) do
+							local data = self:getData(type, name)
+							if(data == nil) then
+								self:warn("Client is missing "..type.." data: ", name)
+							else
+								self:putDataForTeam(team, data)
+							end
+						end
+					end
+				end
+			end
+		},
+		[self.ChangeScoreboardToFlagTexturePacketID] = {
+			function() end,
+			function(panelToData)
+				for teamPanel, texDataName in pairs(panelToData) do
+					local texData = self:getData("flags", texDataName)
+					if(texData == nil) then
+						self:warn("Client is missing flag data: ", texDataName)
+						return
+					end
+
+					self:applyScoreboard(teamPanel, texData)
+				end
+			end
+		},
+		[self.ChangeTeamNameToFlagPacketID] = {
+			function() end,
+			function(panelToData)
+				for teamPanel, data in pairs(panelToData) do
+					local team = self.NamesToTeam[data.name]
+					if(team == nil) then
+						self:warn("Client is missing a team: ", data.name)
+						return
+					end
+
+					self:applyTeamName(team, teamPanel, data.displayName)
+				end
+			end
+		},
+		[self.ChangeTeamColorToFlagPacketID] = {
+			function() end,
+			function(panelToData)
+				for teamPanel, data in pairs(panelToData) do
+					local team = self.NamesToTeam[data.name]
+					if(team == nil) then
+						self:warn("Client is missing a team: ", data.name)
+						return
+					end
+
+					self:applyTeamColor(team, teamPanel, Color(data.r, data.g, data.b, data.a))
+				end
+			end
+		},
+		[self.AssignTeamColorToFlagPacketID] = {
+			function() end,
+			function(flagNameToTeamColorDatas)
+				for flagName, data in pairs(flagNameToTeamColorDatas) do
+					local texData = self:getData("flags", flagName)
+					if(texData == nil) then
+						self:warn("Client is missing flag data: ", flagName)
+						return
+					end
+
+					texData.teamColor = Color(data.r, data.g, data.b, data.a)
+				end
+			end
+		},
+ 		[self.AssignMaterialColorToFlagPacketID] = {
+			function() end,
+			function(flagNameToMatColorDatas)
+				for flagName, data in pairs(flagNameToMatColorDatas) do
+					local texData = self:getData("flags", flagName)
+					if(texData == nil) then
+						self:warn("Client is missing flag data: ", flagName)
+						return
+					end
+
+					texData.overrideMaterialColor = Color(data.r, data.g, data.b, data.a)
+				end
+			end
+		},
+		[self.AssignVoiceToFlagPacketID] = {
+			function() end,
+			function(flagToVoices)
+				self.FlagToVoices = flagToVoices
+			end
+		},
+		[self.ReadyToSyncPacketID] = {
+			function(player)
+				self:synchronizeAll(OnlinePlayer.GetPlayerFromName(player))
+			end,
+			function() end,
+		},
+		[self.AssignFlagTexturePacketID] = {
+			function(player, capturePointName)
+				local flag = self.NamesToCapturePoints[capturePointName]
+				if(flag and flag.flagRenderer and flag.flagRenderer.material and flag.flagRenderer.material.mainTexture) then
+					local flagName = flag.name
+					local textureName = flag.flagRenderer.material.mainTexture.name
+
+					self:sendPacketToNullablePlayer({ {[flagName] = {textureName=textureName}} }, self.AssignFlagTexturePacketID, true, player)
+				end
+			end,
+			function(pointsToData)
+				for pointName, data in pairs(pointsToData) do
+					local textureName = data.textureName
+					local capturePoint = self.NamesToCapturePoints[pointName]
+
+					if(textureName == "DEFAULT") then
+						capturePoint.flagRenderer.material.SetTexture("_MainTex", nil)
+						capturePoint.flagRenderer.material.name = "DEFAULT"
+						return
+					end
+					local texData = self:getData("flags", textureName)
+					if(texData == nil) then
+						self:warn("Client is missing flag data: ", textureName)
+						return
+					end
+
+					if(data.newOwner) then
+						self:overrideFlagTakenOverlay(capturePoint, data.newOwner, texData)
+					end
+					self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texData.texture, texData.overrideMaterialColor))
+				end
+			end,
+		},
+		[self.AssignMeshAndFlagToActorPacketID] = {
+			function() end,
+			function(actorDatas)
+				if(not self.NamesToActors) then
+					self.NamesToActors = {}
+				end
+
+				for actorName, data in pairs(actorDatas) do
+					local textureName = data.textureName
+					local meshNames = data.meshNames or {}
+
+					local meshDatas = {}
+					for _, meshName in ipairs(meshNames) do
+						table.insert(meshDatas, self:getData("meshes", meshName))
+					end
+
+					if(not self.NamesToActors[actorName]) then
+						-- construct the names as necessary
+						for _, actor in ipairs(ActorManager.actors) do
+							self.NamesToActors[actor.name] = actor
+						end
+					end
+
+					local actor = self.NamesToActors[actorName]
+					local texData = self:getData("flags", textureName)
+
+					if(texData == nil) then
+						self:warn("Client is missing flag data: ", textureName)
+						return
+					end
+
+					if(#meshDatas > 0) then
+						while(actor.isDead) do
+							self:debug(actorName.." is dead! Have to wait until we can apply meshes..")
+							coroutine.yield(WaitForSeconds(0.2))
+						end
+
+						actor.RemoveAccessories()
+						for _, meshData in ipairs(meshDatas) do
+							self:addMeshDataToActor(actor, texData.texture, meshData)
+						end
+					end
+
+					self.ActorsToTexture[actor] = texData.texture -- for weapon swapping
+
+					self:handleAdditionalActorWork(actor, texData.texture)
+				end
+			end,
+		}
+	}
+
+	for team, name in pairs(self.TeamToName) do
+		self.TeamToActors[team] = {}
+		self.NamesToTeam[name] = team
+	end
 
 	for team, _ in pairs(self.TeamToName) do
 		self.TeamToData[team] = {
@@ -658,26 +946,15 @@ function MianFlagFramework:Awake()
 		}
 	end
 
-	for _, actor in ipairs(self.Actors) do
-		if(actor.team) ~= Team.Neutral then 
-			table.insert(self.TeamToActors[actor.team], actor)
-		 end
-		 self.NamesToActors[actor.name] = actor
-	end
-
 	for _, point in ipairs(ActorManager.capturePoints) do
 		self.NamesToCapturePoints[point.name] = point
-	end
-
-	if(isMultiplayer()) then
-		self:log("I see that you are in multiplayer... have fun, bugs be ahoy! You are the "..((isHost() and "Host") or "Client"))
-
-		GameEventsOnline.onReceivePacket.AddListener(self, "onPacketReceived")
 	end
 end
 
 function MianFlagFramework:Start()
 	self:log("Starting framework version "..self.version)
+	self.json = self.targets.Json.self
+	self:TestJson()
 
     self.RegisteringPacks = true
     local scriptedBehaviours = GameObject.FindObjectsOfType(ScriptedBehaviour)
@@ -696,13 +973,17 @@ function MianFlagFramework:Start()
 	self:log("Finished registering all packs! Starting the configuration...")
 
 	for _, actor in ipairs(ActorManager.actors) do
+		if(actor.team) ~= Team.Neutral then
+			table.insert(self.TeamToActors[actor.team], actor)
+		 end
+
 		if(self.TeamToName[actor.team] == nil) then
 			self:log("Detected Multi-Teams Battle but Love Bites is not installed!")
 			self.gameObject.GetComponent(TriggerScriptedSignal).Send("detectedMTWithoutLB")
 			return
 		end
 	end
-	
+
 	for _, capturePoint in ipairs(self.Flags) do
 		if(isHost()) then
 			self:autoSetPointMaterial(capturePoint)
@@ -738,11 +1019,15 @@ function MianFlagFramework:Start()
 	GameEvents.onCapturePointCaptured.AddListener(self,"autoSetPointMaterial")
 	GameEvents.onCapturePointNeutralized.AddListener(self,"autoSetPointMaterial")
 
-	if(isHost()) then
-		if(self.ApplyTextureToVehicles) then
-			GameEvents.onVehicleSpawn.AddListener(self, "onVehicleSpawned")
-		end
+	if(self.ApplyTextureToVehicles) then
+		GameEvents.onVehicleSpawn.AddListener(self, "onVehicleSpawned")
 
+		for _, vehicle in ipairs(ActorManager.vehicles) do
+			self:onVehicleSpawned(vehicle)
+		end
+	end
+
+	if(isHost()) then
 		local TeamToName = cloneDict(self.TeamToName)
 		TeamToName[Team.Neutral] = nil
 		TeamToName = dictToArray(TeamToName)
@@ -815,10 +1100,10 @@ function MianFlagFramework:Start()
 				if(self.ChangeTeamNamesToFlagName) then
 					local name = (firstTexData == lastTexData and firstTexData.teamName:upper()) or firstTexData.teamName:upper().." ALLIES"
 			
-					GameManager.SetTeamName(team, name)
-					GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific.."/Header Panel/Text Team").GetComponent(Text).text = name
+					self:applyTeamName(team, teamSpecific, name)
 				end
 		
+				-- synchronized to client
 				if(self.ChangeTeamColorToFlagColor) then
 					local color = firstTexData.teamColor or ColorScheme.GetTeamColor(team)
 
@@ -844,18 +1129,12 @@ function MianFlagFramework:Start()
 					end
 
 					color = Color(color.r, color.g, color.b)
-					local funnyColor = Color(color.r * 255, color.g * 255, color.b * 255)
-					ColorScheme.SetTeamColor(team, (self.FunnyMode and funnyColor) or color)
-					color.a = 0.392
-					GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific.."/Header Panel").GetComponent(Image).color = color
+					self:applyTeamColor(team, teamSpecific, color)
 				end
 
+				-- synchronized to client
 				if(self.ChangeScoreboardToTeamFlag) then
-					local teamPanelImage = GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific).GetComponent(Image)
-					-- local a = teamPanelImage.color.a
-					teamPanelImage.material = self:createOrGetExistingMaterialFromTexture("UI", firstTexData.texture, nil, 1, teamPanelImage.material)
-					local color = Color(0.6, 0.6, 0.6, 0.5)
-					teamPanelImage.color = color
+					self:applyScoreboard(teamSpecific, firstTexData)
 				end
 
 				self.TextureForSpawn[team] = {texture=firstTexData.texture}
@@ -870,23 +1149,53 @@ function MianFlagFramework:Start()
 				end
 			end
 		end
+	end
 
-		if(self.ApplyTextureToVehicles) then
-			for _, vehicle in ipairs(ActorManager.vehicles) do
-				self:onVehicleSpawned(vehicle)
-			end
+	if(isMultiplayer()) then
+		GameEventsOnline.onPlayerDisconnect.AddListener(self, "onPlayerDisconnect")
+
+		if(isHost()) then
+			self:synchronizeAll()
 		end
 	end
 
-	if(isMultiplayer() and isHost()) then
-		self:synchronizeAll()
-	end
-
+	self.GameStarted = true
 	if(isClient()) then
-		self.GameStarted = true -- clients might join at any time
 		self:sendPacketToServer({}, self.ReadyToSyncPacketID, true)
 	end
 end
+
+function MianFlagFramework:applyTeamName(team, teamSpecific, name)
+	self.TeamPanelToName = self.TeamPanelToName or {}
+
+	GameManager.SetTeamName(team, name)
+	GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific.."/Header Panel/Text Team").GetComponent(Text).text = name
+	self.TeamPanelToName[teamSpecific] = {team, name}
+end
+
+
+function MianFlagFramework:applyTeamColor(team, teamSpecific, color)
+	self.TeamPanelToColor = self.TeamPanelToColor or {}
+
+	local funnyColor = Color(color.r * 255, color.g * 255, color.b * 255)
+	ColorScheme.SetTeamColor(team, (self.FunnyMode and funnyColor) or color)
+	color.a = 0.392
+	GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific.."/Header Panel").GetComponent(Image).color = color
+
+	self.TeamPanelToColor[teamSpecific] = {team, color}
+end
+
+function MianFlagFramework:applyScoreboard(teamSpecific, texData)
+	self.TeamPanelToMaterial = self.TeamPanelToMaterial or {}
+
+	local teamPanelImage = GameObject.Find("Scoreboard Canvas/Panel/"..teamSpecific).GetComponent(Image)
+	teamPanelImage.material = self:createOrGetExistingMaterialFromTexture("UI", texData.texture, nil, 1, teamPanelImage.material)
+	local color = Color(0.6, 0.6, 0.6, 0.5)
+	teamPanelImage.color = color
+
+	self.TeamPanelToMaterial[teamSpecific] = texData
+end
+
 -- The two functions below are to handle compatiblity with old mutator packs
 function MianFlagFramework:addTextureData()
 	error("Detected an outdated flag mutator script! Please get the newest lua file from GitHub. This function is only here to tell you this. Otherwise it does absolutely nothing.")
@@ -1335,12 +1644,36 @@ function MianFlagFramework:onSwapWeapon(weapon, actor)
     end
 end
 
+function MianFlagFramework:handleAdditionalActorWork(actor, texture)
+	local datas = self.FlagToVoices
+	local voicePack = texture and datas[texture.name]
+	if(voicePack) then
+		self:debug("Assigning " ..voicePack.. " to " ..actor.name)
+		for _, component in ipairs(self.TeamVoiceMutators) do
+			component.self:AddActorOverride(actor, voicePack)
+		end
+	end
+
+	if(Extensions.Get("lovebites") and self.SetIndividualActorColor and texture) then
+		local data = self:getData("flags", texture.name)
+		if(data) then
+			ColorSchemeExtensions.OverrideActorColor(actor, self:getData("flags", texture.name).teamColor)
+		end
+	end
+
+	self:onSwapWeapon(actor.activeWeapon, actor) -- doesn't run on initial spawn, so we gotta do it ourselves
+end
+
 function MianFlagFramework:onActorSpawn(actor)
-	self.GameStarted = true
+	self.ActorsSpawnedYet = true
 
 	if(self.ApplyTextureToWeapons and not self.ActorsHaveListener[actor]) then
 		self.script.AddValueMonitor("monitorActiveWeapon", "onSwapWeapon", actor)
 		self.ActorsHaveListener[actor] = true
+	end
+
+	if(isClient()) then
+		return -- the rest will be handled by the server
 	end
 
 	local team = actor.team
@@ -1392,15 +1725,6 @@ function MianFlagFramework:onActorSpawn(actor)
 		end
 	end
 
-	datas = self.FlagToVoices
-	local voicePack = texture and datas[texture.name]
-	if(voicePack) then
-		self:debug("Assigning " ..voicePack.. " to " ..actor.name)
-		for _, component in ipairs(self.TeamVoiceMutators) do
-			component.self:AddActorOverride(actor, voicePack)
-		end
-	end
-
 	-- Accessories handled here
 	datas = (actor.isPlayer and #self.PlayerData.meshesArray > 0 and self.PlayerData) or self.FlagToMeshes
 
@@ -1438,18 +1762,11 @@ function MianFlagFramework:onActorSpawn(actor)
 		table.remove(randomizationPool, random)
 	end
 
-	if(texture ~= nil and #meshDatasToSend > 0) then
-		self:sendPacketToEveryone( { actor.name, texture.name, table.unpack(meshDatasToSend) }, self.AssignMeshAndFlagToActorPacketID, true)
+	if(texture) then
+		self:sendPacketToNullablePlayer( { {[actor.name]={textureName=texture.name, meshNames=meshDatasToSend} }}, self.AssignMeshAndFlagToActorPacketID, true)
 	end
 
-	if(Extensions.Get("lovebites") and self.SetIndividualActorColor and texture) then
-		local data = self:getData("flags", texture.name)
-		if(data) then
-			ColorSchemeExtensions.OverrideActorColor(actor, self:getData("flags", texture.name).teamColor)
-		end
-	end
-
-	self:onSwapWeapon(actor.activeWeapon, actor) -- doesn't run on initial spawn, so we gotta do it ourselves
+	self:handleAdditionalActorWork(actor, texture)
 end
 
 function MianFlagFramework:addMeshDataToActor(actor, texture, meshData)
@@ -1465,17 +1782,41 @@ function MianFlagFramework:addMeshDataToActor(actor, texture, meshData)
 	actor.AddAccessory(meshData.mesh, materials)
 end
 
-function MianFlagFramework:autoSetPointMaterial(capturePoint, newOwner)
-	if(isClient()) then
-		-- client is automatically sent flag data. The only thing it needs is the color to be manually set
-		self:sendPacketToServer({capturePoint.name}, self.GimmeMaterialColorPacketID, true)
-		return
-	end
+function MianFlagFramework:overrideFlagTakenOverlay(capturePoint, newOwner, texData)
+	local ownerToUse = self:getBecomingOwner(capturePoint)
 
-	local ownerToUse = self:getOwner(capturePoint)
+	-- assumes newOwner is a string because this is called on clients too
+	if(newOwner == self.TeamToName[ownerToUse]) then
+		-- This means that the capture point was neutralized
+		if(self.OverlayLabel.activeSelf) then
+			local textComponent = self.OverlayLabel.GetComponent(Text)
+			local _, endI = textComponent.text:find("</color>")
+			local nameString = textComponent.text:sub(1, endI)
+			local endingString = textComponent.text:sub(endI+1)
+
+			local displayName = (self.ChangeTeamNamesToFlagName and texData.teamName) or nameString
+			local tColor = (self.ChangeTeamColorToFlagColor and texData.teamColor) or ColorScheme.GetTeamColor(newOwner)
+			local color = Color(tColor.r, tColor.g, tColor.b)
+			local colorTag = ColorScheme.RichTextColorTag(color)
+			local stringToUse = colorTag..displayName.."</color>"..endingString
+
+			textComponent.text = stringToUse
+		end
+
+		self.TextureForSpawn[capturePoint] = nil
+	end
+end
+
+function MianFlagFramework:autoSetPointMaterial(capturePoint)
+	local ownerToUse = self:getBecomingOwner(capturePoint)
 
 	if(not ownerToUse or not self.OverlayLabel) then
 		return -- prob just game restarting or smth
+	end
+
+	if(isClient()) then
+		self:sendPacketToServer({capturePoint.name}, self.AssignFlagTexturePacketID, true)
+		return
 	end
 
 	local datas = self.TeamToData[ownerToUse]
@@ -1487,7 +1828,7 @@ function MianFlagFramework:autoSetPointMaterial(capturePoint, newOwner)
 	and (datas.flags[capturePoint.flagRenderer.material.mainTexture.name] or (ownerToUse == Player.actor.team and self.PlayerData.flags[capturePoint.flagRenderer.material.mainTexture.name]))) then
 		texture = capturePoint.flagRenderer.material.mainTexture
 	end
-	
+
 	local friendlyActor = self:findFirstFriendlyActorWithinCapturePoint(capturePoint)
 	if(friendlyActor and friendlyActor.squad) then
 		friendlyActor = friendlyActor.squad.leader or friendlyActor
@@ -1497,7 +1838,7 @@ function MianFlagFramework:autoSetPointMaterial(capturePoint, newOwner)
 	if(ownerToUse ~= Team.Neutral) then
 		texture = texture
 		or (friendlyActor and self.ActorsToTexture[friendlyActor])
-		or (self.GameStarted and datas.flagsArray[randomNum] and datas.flagsArray[randomNum].texture)
+		or (self.ActorsSpawnedYet and datas.flagsArray[randomNum] and datas.flagsArray[randomNum].texture)
 		or (self:getRunnerUp(ownerToUse) and self:getAndIncrementRunnerUp(ownerToUse).texture)
 	end
 
@@ -1506,7 +1847,6 @@ function MianFlagFramework:autoSetPointMaterial(capturePoint, newOwner)
 			self:debug("No textures to use for "..ColorScheme.FormatTeamColor(self.TeamToName[ownerToUse], ownerToUse, ColorVariant.Bright)..": Using DEFAULT")
 		end
 		if(capturePoint.flagRenderer ~= nil) then
-			self:sendPacketToEveryone({capturePoint.name, "DEFAULT"}, self.AssignFlagTexturePacketID, true)
 			capturePoint.flagRenderer.material.SetTexture("_MainTex", nil)
 			capturePoint.flagRenderer.material.name = "DEFAULT"
 		end
@@ -1515,28 +1855,12 @@ function MianFlagFramework:autoSetPointMaterial(capturePoint, newOwner)
 
 	local texData = self:getData("flags", texture.name)
 
-	if(newOwner == ownerToUse) then
-		-- This means that the capture point was neutralized
-		if(self.OverlayLabel.activeSelf) then
-			local textComponent = self.OverlayLabel.GetComponent(Text)
-			local _, endI = textComponent.text:find("</color>")
-			local nameString = textComponent.text:sub(1, endI)
-			local endingString = textComponent.text:sub(endI+1)
-	
-			local displayName = (self.ChangeTeamNamesToFlagName and texData.teamName) or nameString
-			local tColor = (self.ChangeTeamColorToFlagColor and texData.teamColor) or ColorScheme.GetTeamColor(newOwner)
-			local color = Color(tColor.r, tColor.g, tColor.b)
-			local colorTag = ColorScheme.RichTextColorTag(color)
-			local stringToUse = colorTag..displayName.."</color>"..endingString
-	
-			textComponent.text = stringToUse
-		end
-
-		self.TextureForSpawn[capturePoint] = nil
-	end
-
-	self:sendPacketToEveryone({capturePoint.name, texture.name}, self.AssignFlagTexturePacketID, true)
+	-- changed to name to make it easier to serialize
+	ownerToUse = self.TeamToName[ownerToUse]
+	self:overrideFlagTakenOverlay(capturePoint, ownerToUse, texData)
 	self:setPointMaterial(capturePoint, self:createOrGetExistingMaterialFromTexture("Flags", texture, texData.overrideMaterialColor))
+
+	self:sendPacketToNullablePlayer({ {[capturePoint.name] = {newOwner=ownerToUse,textureName=texData.name}} }, self.AssignFlagTexturePacketID, true)
 end
 
 function MianFlagFramework:setPointMaterial(capturePoint, material)
@@ -1552,7 +1876,7 @@ function MianFlagFramework:setPointMaterial(capturePoint, material)
 	end
 end
 
-function MianFlagFramework:getOwner(capturePoint)
+function MianFlagFramework:getBecomingOwner(capturePoint)
 	return capturePoint.pendingOwner or capturePoint.owner
 end
 
@@ -1617,9 +1941,9 @@ function MianFlagFramework:getMutatorsWithType(type, exclude)
 end
 
 function MianFlagFramework:findFirstFriendlyActorWithinCapturePoint(capturePoint)
-	local team = self:getOwner(capturePoint)
+	local team = self:getBecomingOwner(capturePoint)
 	if(not team or team == Team.Neutral) then return end
-	
+
 	local toUse = self.TeamToActors[team]
 	for _, actor in ipairs(toUse) do
 		if(actor.currentCapturePoint == capturePoint) then
